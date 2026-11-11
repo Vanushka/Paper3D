@@ -170,9 +170,12 @@ def test_fold_edges_skip_only_flat_cuts(cat):
 
 @pytest.mark.parametrize("dy", [-1.0, 0.0, 1.0])
 def test_ear_inner_corner_height(dy):
-    ear = p3.Quadruped(ear_top_dy=dy).build()["ear_left"]
-    assert ear.is_watertight and ear.is_volume
-    assert len(ear.vertices) == 6  # опущенный угол не срезается оболочкой
+    for ear in (p3.Quadruped(ear_top_dy=dy).build()["ear_left"],
+                # ухо с кончиком наружу: поднятый угол — выпуклое ухо, опущенный — впадина
+                # (у почти отвесного уха по умолчанию поднятый угол даёт пологий обратный сгиб)
+                p3.Quadruped(ear_top_dy=dy, ear_lean=0.7, ear_top=0.7, ear_tip_z=1.3, ear_h=1.6).build()["ear_left"]):
+        assert ear.is_watertight and ear.is_volume
+        assert len(ear.vertices) == 6  # опущенный угол не срезается оболочкой
     assert ear.is_convex == (dy >= 0)
 
 

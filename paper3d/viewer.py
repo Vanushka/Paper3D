@@ -38,6 +38,7 @@ def viewer_html(parts, faces, bake=None, edges: bool = True, height: int = 600,
         tex = "data:image/jpeg;base64," + base64.b64encode(jpg.tobytes()).decode()
     data = dict(pos=np.round(pos, 5).tolist(), uv=np.round(uv, 6).tolist(), nrm=np.round(nrm, 4).tolist(),
                 lines=np.round(lines, 5).tolist(), center=((lo + hi) / 2).tolist(), size=float(np.max(hi - lo)),
+                lo=lo.tolist(), hi=hi.tolist(),
                 view=list(view), tex=tex, edges=edges, color=color)
     return _PAGE.replace("__DATA__", json.dumps(data)).replace("__THREE__", THREE) \
         .replace("__H__", str(height)).replace("__BG__", background)
@@ -52,10 +53,28 @@ gap:14px;padding:0 16px;text-align:center;background:__BG__;font:14px sans-serif
 #load .spin{width:36px;height:36px;border:3px solid #ccd0d6;border-top-color:#dd2222;border-radius:50%;
 animation:spin .8s linear infinite}
 #load.err .spin{display:none}#load.err{color:#b22}
-@keyframes spin{to{transform:rotate(360deg)}}</style>
+@keyframes spin{to{transform:rotate(360deg)}}
+#bar{display:flex;flex-wrap:wrap;gap:4px;padding:4px 6px;height:28px;box-sizing:content-box;
+font:13px sans-serif;align-items:center}
+#bar button{border:1px solid #c5cad1;background:#fff;border-radius:6px;padding:3px 9px;cursor:pointer;color:#333;
+font:inherit}
+#bar button:hover{border-color:#dd2222}
+#bar button.on{background:#dd2222;border-color:#dd2222;color:#fff}
+#bar #fs{margin-left:auto}
+html:fullscreen,html:fullscreen body{height:100%}</style>
 <script type="importmap">{"imports":{"three":"__THREE__/build/three.module.js",
 "three/addons/":"__THREE__/examples/jsm/"}}</script>
 </head><body>
+<div id="bar">
+<button data-v="front" title="Строго спереди, без перспективы">Спереди</button>
+<button data-v="left" title="Сторона −X (детали *_left): спереди она слева">Слева (L)</button>
+<button data-v="right" title="Сторона +X (детали *_right): спереди она справа">Справа (R)</button>
+<button data-v="back" title="Строго сзади, без перспективы">Сзади</button>
+<button data-v="top" title="Сверху, голова вверху кадра">Сверху</button>
+<button data-v="bottom" title="Снизу, голова вверху кадра">Снизу</button>
+<button data-v="free" class="on" title="Свободное вращение мышью">3D</button>
+<button id="fs" title="Развернуть просмотр на весь экран (Esc — свернуть)">⛶ Во весь экран</button>
+</div>
 <div id="load"><div class="spin"></div><div id="msg">Загружаю 3D-просмотр…</div></div>
 <script>
 // прелоадер виден сразу, пока грузится three.js с CDN и разбирается модель
@@ -74,17 +93,19 @@ function loadDone() {
   clearTimeout(slow);
   requestAnimationFrame(() => load.classList.add("done"));
 }
-const W = () => document.body.clientWidth, H = __H__;
+const BAR = document.getElementById("bar").offsetHeight;
+const W = () => document.body.clientWidth;
+const H = () => (document.fullscreenElement ? window.innerHeight : __H__) - BAR;
 let renderer;
 try { renderer = new THREE.WebGLRenderer({antialias: true}); }
 catch (e) { loadFail("Браузер не поддерживает WebGL — 3D-просмотр недоступен"); throw e; }
 renderer.setPixelRatio(window.devicePixelRatio);
-renderer.setSize(W(), H);
+renderer.setSize(W(), H());
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 document.body.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color("__BG__");
-const camera = new THREE.PerspectiveCamera(30, W() / H, D.size / 100, D.size * 50);
+const camera = new THREE.PerspectiveCamera(30, W() / H(), D.size / 100, D.size * 50);
 const c = new THREE.Vector3(...D.center);
 const az = D.view[0] * Math.PI / 180, el = D.view[1] * Math.PI / 180, r = D.size * 2.6;
 camera.position.set(c.x + r * Math.sin(az) * Math.cos(el), c.y + r * Math.sin(el), c.z + r * Math.cos(az) * Math.cos(el));
@@ -100,7 +121,7 @@ g.setAttribute("uv", new THREE.Float32BufferAttribute(D.uv, 2));
 let mat;
 if (D.tex) {
   loadMsg("Накладываю цвета с фото…");
-  const t = new THREE.TextureLoader().load(D.tex, () => { renderer.render(scene, camera); loadDone(); },
+  const t = new THREE.TextureLoader().load(D.tex, () => { renderer.render(scene, active); loadDone(); },
                                            undefined, () => loadFail("Не удалось загрузить текстуру"));
   t.colorSpace = THREE.SRGBColorSpace;
   t.anisotropy = renderer.capabilities.getMaxAnisotropy();
@@ -121,10 +142,58 @@ if (D.edges) {
   lg.setAttribute("position", new THREE.Float32BufferAttribute(D.lines, 3));
   scene.add(new THREE.LineSegments(lg, new THREE.LineBasicMaterial({color: 0xdd2222})));
 }
-window.addEventListener("resize", () => {
-  camera.aspect = W() / H; camera.updateProjectionMatrix(); renderer.setSize(W(), H);
+// виды строго по осям: ортографическая камера (без перспективы), модель целиком в кадре с одинаковым
+// запасом — по таким скринам раскраску можно точно перенести обратно на грани
+const VIEWS = {
+  front: [[0, 0, 1], [0, 1, 0]], back: [[0, 0, -1], [0, 1, 0]],
+  left: [[-1, 0, 0], [0, 1, 0]], right: [[1, 0, 0], [0, 1, 0]],
+  top: [[0, 1, 0], [0, 0, 1]], bottom: [[0, -1, 0], [0, 0, 1]],
+};
+const MARGIN = 1.12;
+const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, D.size / 100, D.size * 50);
+let active = camera, current = "free";
+function fitOrtho() {
+  const [dir, up] = VIEWS[current].map(v => new THREE.Vector3(...v));
+  const right = new THREE.Vector3().crossVectors(up, dir);
+  let hw = 0, hh = 0;  // полуширина и полувысота габаритов модели в кадре
+  for (const x of [D.lo[0], D.hi[0]]) for (const y of [D.lo[1], D.hi[1]]) for (const z of [D.lo[2], D.hi[2]]) {
+    const p = new THREE.Vector3(x, y, z).sub(c);
+    hw = Math.max(hw, Math.abs(p.dot(right))); hh = Math.max(hh, Math.abs(p.dot(up)));
+  }
+  const a = W() / H();
+  let h = Math.max(hh, hw / a) * MARGIN;
+  ortho.left = -h * a; ortho.right = h * a; ortho.top = h; ortho.bottom = -h;
+  ortho.position.copy(c).addScaledVector(dir, D.size * 5);
+  ortho.up.copy(up);
+  ortho.lookAt(c);
+  ortho.updateProjectionMatrix();
+}
+function setView(v) {
+  current = v;
+  for (const b of document.querySelectorAll("#bar button[data-v]")) b.classList.toggle("on", b.dataset.v === v);
+  if (v === "free") { active = camera; controls.enabled = true; return; }
+  active = ortho; controls.enabled = false;
+  fitOrtho();
+}
+for (const b of document.querySelectorAll("#bar button[data-v]")) b.addEventListener("click", () => setView(b.dataset.v));
+function resize() {
+  camera.aspect = W() / H(); camera.updateProjectionMatrix(); renderer.setSize(W(), H());
+  if (current !== "free") fitOrtho();
+}
+window.addEventListener("resize", resize);
+// во весь экран — весь документ просмотра; кнопка становится «Свернуть» (Esc тоже сворачивает)
+const fs = document.getElementById("fs");
+if (!document.fullscreenEnabled) fs.style.display = "none";
+fs.addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen().catch(e => console.warn("Во весь экран не вышло:", e));
+});
+document.addEventListener("fullscreenchange", () => {
+  fs.textContent = document.fullscreenElement ? "✕ Свернуть" : "⛶ Во весь экран";
+  fs.title = document.fullscreenElement ? "Вернуть обычный размер (Esc)" : "Развернуть просмотр на весь экран (Esc — свернуть)";
+  resize();
 });
 if (!D.tex) loadDone();
-(function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, camera); })();
+(function loop() { requestAnimationFrame(loop); controls.update(); renderer.render(scene, active); })();
 </script></body></html>
 """
