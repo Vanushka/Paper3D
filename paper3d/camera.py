@@ -6,6 +6,8 @@ import cv2
 import numpy as np
 import trimesh
 
+from .export import fold_edges
+
 
 @dataclass
 class Camera:
@@ -104,13 +106,19 @@ def overlay(image: np.ndarray, parts, faces, cam: Camera, color=(255, 40, 40)) -
     idmap, items = face_buffer(parts, faces, cam, w, h)
     thick = max(1, round(min(w, h) / 400))
     kernel = np.ones((2 * thick + 3,) * 2, np.uint8)
+    folds = {id(f): fe for fs in faces.values() for f, fe in zip(fs, fold_edges(fs))}  # без разрезов
+    frame = model_frame(parts)
+    uvs = {name: cam.project(mesh.vertices, *frame, w, h)[0] for name, mesh in parts.items()}
     edges = np.zeros((h, w), np.uint8)
     for i in np.unique(idmap):
         if i < 0:
             continue
+        name, f, _ = items[i]
+        uv = uvs[name]
         own = cv2.dilate((idmap == i).astype(np.uint8), kernel)  # ребро видно там, где видна грань
         layer = np.zeros((h, w), np.uint8)
-        cv2.polylines(layer, [np.round(items[i][2] * 4).astype(np.int32)], True, 1, thick, cv2.LINE_8, shift=2)
+        segs = [np.round(uv[list(e)] * 4).astype(np.int32) for e in folds[id(f)]]
+        cv2.polylines(layer, segs, False, 1, thick, cv2.LINE_8, shift=2)
         edges |= layer & own
     out = image.copy()
     out[edges > 0] = color

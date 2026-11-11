@@ -9,6 +9,7 @@ import streamlit as st
 import paper3d as p3
 from paper3d.camera import Camera, overlay
 from paper3d.silhouette import load_image
+from paper3d.coat import paint
 from paper3d.export import export_textured
 from paper3d.texture import bake
 from paper3d.viewer import viewer_html
@@ -38,6 +39,13 @@ div[data-testid="stColumn"]:has(.st-key-viewer) {
 """, unsafe_allow_html=True)
 
 MODEL_COLOR = "#8c9096"  # цвет модели без текстуры
+VIEWER_LOADING = """
+<div style="height:600px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;
+background:#eef0f3;font:14px sans-serif;color:#666">
+<div style="width:36px;height:36px;border:3px solid #ccd0d6;border-top-color:#dd2222;border-radius:50%;
+animation:p3spin .8s linear infinite"></div>Строю и раскрашиваю модель…</div>
+<style>@keyframes p3spin{to{transform:rotate(360deg)}}</style>
+"""
 
 DEFAULTS = p3.Quadruped().to_dict()
 
@@ -78,6 +86,14 @@ if "p_body_w" not in st.session_state:
         set_camera(view, cam)
 
 
+@st.cache_data(show_spinner="Раскрашиваю…", max_entries=4)
+def painted(params_json: str, convex: bool):
+    """Окрас Нори, нарисованный по граням (в единицах шаблона, до масштабирования)."""
+    q = p3.Quadruped.from_dict(json.loads(params_json))
+    parts = q.build()
+    return paint(q, parts, {n: p3.merge_faces(m, convex) for n, m in parts.items()})
+
+
 @st.cache_data(show_spinner=False, max_entries=8)
 def photo_rgb(data: bytes, max_side: int = 900) -> np.ndarray:
     """Фото, уменьшенное для быстрого наложения каркаса."""
@@ -99,6 +115,18 @@ def baked(params_json: str, convex: bool, photos: tuple[tuple[bytes, tuple], ...
 
 left, center, right = st.columns([1, 2, 1.2])
 
+# просмотр заводим первым: загрузка видна сразу, пока считаются каркасы на фото и модель
+viewer = center.container(key="viewer")
+with viewer:
+    st.subheader("3D-просмотр")
+    t1, t2 = st.columns(2)
+    colors = t1.selectbox("🎨 Окраска", ["coat", "photo", "none"], key="colors", label_visibility="collapsed",
+                          format_func={"coat": "🎨 Окрас Нори", "photo": "📷 Цвета с фото-образцов",
+                                       "none": "Без цвета"}.get)
+    edges = t2.checkbox("Линии сгиба", value=True, key="edges")
+    screen = st.empty()
+    screen.html(VIEWER_LOADING)
+
 with right:
     st.subheader("Параметры")
 
@@ -106,6 +134,10 @@ with right:
     convex = st.checkbox("Только выпуклые грани", value=True,
                          help="Вогнутые грани делятся на выпуклые части: не все программы развёртки "
                               "правильно читают вогнутые многоугольники из OBJ. Новые рёбра плоские (сгиб 0°).")
+    up = st.radio("Верх в OBJ", ["z", "y"], horizontal=True,
+                  format_func={"z": "ось Z (PaperMaker, Blender)", "y": "ось Y"}.get,
+                  help="Какая ось в файле смотрит вверх. Если в редакторе модель стоит на хвосте — "
+                       "переключите.")
 
     for group, group_fields in p3.param_groups().items():
         with st.expander(group, expanded=group == "Тело"):
@@ -144,20 +176,18 @@ with left:
     st.caption("Подгоните камеру так, чтобы красный каркас лёг на линии сгиба на фото: "
                "по камерам цвета с фото переносятся на грани модели.")
 
-with center, st.container(key="viewer"):
-    st.subheader("3D-просмотр")
+with viewer:
     try:
         model = p3.generate(params, height=height, convex=convex)
     except Exception as e:
-        st.error(f"Не удалось построить модель: {e}")
+        screen.error(f"Не удалось построить модель: {e}")
         st.stop()
 
-    t1, t2 = st.columns(2)
-    colored = t1.toggle("🎨 Цвета с фото", value=True, key="colored")
-    edges = t2.checkbox("Линии сгиба", value=True, key="edges")
-    tex = baked(json.dumps(params.to_dict()), convex, tuple(photos)) if colored else None
-    st.iframe(viewer_html(model.parts, model.faces, tex, edges=edges, height=600, color=MODEL_COLOR), height=600)
-    if tex is not None:
+    params_json = json.dumps(params.to_dict())
+    tex = {"coat": lambda: painted(params_json, convex), "photo": lambda: baked(params_json, convex, tuple(photos)),
+           "none": lambda: None}[colors]()
+    screen.iframe(viewer_html(model.parts, model.faces, tex, edges=edges, height=600, color=MODEL_COLOR), height=600)
+    if colors == "photo":
         st.caption(f"С фото взято {tex.coverage:.0%} поверхности, остальное — по симметрии и соседним цветам.")
 
     lo, hi = model.bounds
@@ -167,12 +197,13 @@ with center, st.container(key="viewer"):
     c2.metric("Граней", model.face_count)
     c3.metric("Ш × В × Д, см", f"{size[0]:.1f} × {size[1]:.1f} × {size[2]:.1f}")
 
-    def colored_zip(params_json=json.dumps(params.to_dict()), photos=tuple(photos)) -> bytes:
-        # собирается по нажатию: цвета считаются, даже если в просмотре они выключены
-        return p3.to_zip(export_textured(model.parts, model.faces, baked(params_json, convex, photos)))
+    def colored_zip(params_json=params_json, photos=tuple(photos)) -> bytes:
+        # собирается по нажатию: без цвета в просмотре — с окрасом Нори
+        tex = baked(params_json, convex, photos) if colors == "photo" else painted(params_json, convex)
+        return p3.to_zip(export_textured(model.parts, model.faces, tex, up=up))
 
     c1, c2 = st.columns(2)
-    c1.download_button("⬇ OBJ без цветов", data=p3.export_obj(model.parts, model.faces),
+    c1.download_button("⬇ OBJ без цветов", data=p3.export_obj(model.parts, model.faces, up=up),
                        file_name="papercraft_model.obj", mime="text/plain", width="stretch",
                        help="Только форма: один файл .obj")
     c2.download_button("🎨 OBJ с цветами (zip)", data=colored_zip,

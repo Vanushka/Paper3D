@@ -32,7 +32,8 @@ def test_chamfer_adds_one_face_per_edge():
 
 
 def test_parts_are_closed_and_low_poly(cat):
-    assert all(m.is_watertight and m.volume > 0 for m in cat.parts.values())
+    # туловище — с отверстиями под голову, лапы и хвост, остальные детали замкнутые
+    assert all(m.is_watertight and m.volume > 0 for n, m in cat.parts.items() if n != "body")
     assert cat.face_count < 120
     assert {"body", "head", "ear_left", "ear_right", "tail"} <= set(cat.parts)
     assert sum(n.startswith("leg_") for n in cat.parts) == 4
@@ -77,7 +78,7 @@ def test_extreme_params_still_build():
     q.head_top_side = 3
     q.head_bottom_side = 3
     m = p3.generate(q)
-    assert "tail" not in m.parts and all(m.is_watertight for m in m.parts.values())
+    assert "tail" not in m.parts and all(m.is_watertight for n, m in m.parts.items() if n != "body")
 
 
 def test_reference_mask():
@@ -152,3 +153,63 @@ def test_texture_bake_and_export():
                         resolver=trimesh.resolvers.ZipResolver(io.BytesIO(p3.to_zip(files))),
                         force="mesh")
     assert mesh.visual.uv is not None and len(mesh.visual.uv) == len(mesh.vertices)
+
+
+def test_fold_edges_skip_only_flat_cuts(cat):
+    from paper3d.export import fold_edges
+    for name, faces in cat.faces.items():
+        for f, fe in zip(faces, fold_edges(faces)):
+            loop = list(zip(f.verts, f.verts[1:] + f.verts[:1]))
+            hidden = [e for e in loop if e not in fe]
+            for a, b in hidden:  # скрытое ребро — между кусками одной плоской области
+                other = [g for g in faces if g is not f and a in g.verts and b in g.verts]
+                assert len(other) == 1 and other[0].region == f.region
+    body = cat.faces["body"]
+    assert sum(len(fe) for fe in fold_edges(body)) < sum(len(f.verts) for f in body)
+
+
+@pytest.mark.parametrize("dy", [-1.0, 0.0, 1.0])
+def test_ear_inner_corner_height(dy):
+    ear = p3.Quadruped(ear_top_dy=dy).build()["ear_left"]
+    assert ear.is_watertight and ear.is_volume
+    assert len(ear.vertices) == 6  # опущенный угол не срезается оболочкой
+    assert ear.is_convex == (dy >= 0)
+
+
+def test_body_has_openings_for_inserted_parts(cat):
+    parts = p3.Quadruped().build()
+    body = parts["body"]
+    edges = body.edges_sorted
+    rim = len(trimesh.grouping.group_rows(edges, require_count=1))
+    assert rim > 0 and len(edges) == rim + 2 * len(trimesh.grouping.group_rows(edges, require_count=2))
+    # снаружи туловище — ровный брусок, площадь меньше на отверстия под лапы, хвост и голову
+    leg = parts["leg_front_left"]
+    foot = leg.vertices[np.abs(leg.vertices[:, 1] - leg.bounds[1][1]) < 1e-6]
+    foot_area = np.ptp(foot[:, 0]) * np.ptp(foot[:, 2])
+    assert body.area < body.convex_hull.area - 4 * foot_area
+
+
+def test_obj_up_axis():
+    box = {"box": chamfered_box((0, 0, 0), (1, 2, 3))}
+    y = [l for l in p3.export_obj(box).decode().splitlines() if l.startswith("v ")]
+    z = [l for l in p3.export_obj(box, up="z").decode().splitlines() if l.startswith("v ")]
+    vy = np.array([l.split()[1:] for l in y], float)
+    vz = np.array([l.split()[1:] for l in z], float)
+    assert np.ptp(vz, axis=0) == pytest.approx([1, 3, 2])  # высота 2 ушла в Z
+    assert np.allclose(vz, vy[:, [0, 2, 1]] * (1, -1, 1))
+
+
+def test_coat_paints_black_white_and_dashes(cat):
+    from paper3d.coat import paint
+    q = p3.Quadruped()
+    parts = q.build()
+    faces = {n: p3.merge_faces(m) for n, m in parts.items()}
+    tex = paint(q, parts, faces, size=1024)
+    assert {n: len(u) for n, u in tex.uv.items()} == {n: len(f) for n, f in faces.items()}
+    lum = tex.image.mean(2)
+    assert (lum < 60).mean() > 0.1 and (lum > 200).mean() > 0.1  # и чёрная, и белая шерсть
+    tail = tex.uv["tail"][0]  # хвост чёрный, но с белым пунктиром по сгибам
+    x0, y0 = (tail.min(0) * [1024, -1024] + [0, 1024]).astype(int)
+    x1, y1 = (tail.max(0) * [1024, -1024] + [0, 1024]).astype(int)
+    patch = lum[min(y0, y1):max(y0, y1), x0:x1]
+    assert (patch < 60).mean() > 0.5 and (patch > 200).any()

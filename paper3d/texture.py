@@ -52,9 +52,43 @@ def bake(parts, faces, photos: list[tuple[np.ndarray, Camera]], size: int = 4096
         eye = target + cam.dist * height * cam.rotation()[2]  # положение камеры
         views.append((rgb, cam, idmap, guarded, eye))
 
-    # раскладка граней в атласе
+    atlas = np.zeros((size, size, 3), np.uint8)
+    part_px: dict[str, list] = {}
+    empty = []  # грани, не видные ни на одном фото
+    direct = total = 0
+    tiles, uv = layout(parts, faces, size)
+    for t in tiles:
+        tw, th, pts, poly = t["w"], t["h"], t["pts"], t["poly"]
+        col, got = _sample(t, pts, views, ids, names, parts, faces, target, height)
+        col, got = col.reshape(th, tw, 3), got.reshape(th, tw)
+        if not got.any():  # совсем не видна — берём и пиксели у краёв граней
+            col, got = _sample(t, pts, views, ids, names, parts, faces, target, height, guard=False)
+            col, got = col.reshape(th, tw, 3), got.reshape(th, tw)
+        sl = t["slice"]
+        direct += int((got & (poly > 0)).sum())
+        total += int(poly.sum())
+        if got.any():
+            col = _push_pull(col, got)
+            part_px.setdefault(t["name"], []).append(col[got & (poly > 0)])
+        else:
+            empty.append((t, sl))
+        atlas[sl] = col
+
+    allpx = np.vstack([c for cs in part_px.values() for c in cs]) if part_px else np.full((1, 3), 128)
+    for t, sl in empty:
+        px = np.vstack(part_px[t["name"]]) if t["name"] in part_px else allpx
+        atlas[sl] = np.median(px, axis=0).astype(np.uint8)
+    return Bake(atlas, uv, direct / max(total, 1))
+
+
+def layout(parts, faces, size: int):
+    """Раскладка граней в атласе: тайлы и UV вершин граней.
+
+    Тайл: name, k, face, P (вершины), w×h пикселей, slice в атласе, pts — точка грани
+    в центре каждого пикселя (w·h×3), poly — маска самой грани в тайле.
+    """
     tiles = []
-    for name in names:
+    for name in parts:
         for k, f in enumerate(faces[name]):
             P = parts[name].vertices[f.verts]
             u = P[1] - P[0]
@@ -65,41 +99,18 @@ def bake(parts, faces, photos: list[tuple[np.ndarray, Camera]], size: int = 4096
             tiles.append(dict(name=name, k=k, face=f, P=P, origin=P[0] + lo[0] * u + lo[1] * v,
                               u=u, v=v, q=q - lo, ext=q.max(0) - lo))
     ppu, pos = _pack([t["ext"] for t in tiles], size)
-
-    atlas = np.zeros((size, size, 3), np.uint8)
-    part_px: dict[str, list] = {}
-    empty = []  # грани, не видные ни на одном фото
-    uv: dict[str, list] = {name: [None] * len(faces[name]) for name in names}
-    direct = total = 0
+    uv: dict[str, list] = {name: [None] * len(faces[name]) for name in parts}
     for t, (x0, y0) in zip(tiles, pos):
         tw, th = np.ceil(t["ext"] * ppu).astype(int) + 2 * PAD
         # центры пикселей тайла → точки на плоскости грани
         gx, gy = np.meshgrid(np.arange(tw) + 0.5 - PAD, np.arange(th) + 0.5 - PAD)
-        pts = t["origin"] + (gx.ravel()[:, None] * t["u"] + gy.ravel()[:, None] * t["v"]) / ppu
         poly = np.zeros((th, tw), np.uint8)
         cv2.fillPoly(poly, [np.round((t["q"] * ppu + PAD) * 4).astype(np.int32)], 1, shift=2)
-        col, got = _sample(t, pts, views, ids, names, parts, faces, target, height)
-        col, got = col.reshape(th, tw, 3), got.reshape(th, tw)
-        if not got.any():  # совсем не видна — берём и пиксели у краёв граней
-            col, got = _sample(t, pts, views, ids, names, parts, faces, target, height, guard=False)
-            col, got = col.reshape(th, tw, 3), got.reshape(th, tw)
-        sl = np.s_[y0:y0 + th, x0:x0 + tw]
-        direct += int((got & (poly > 0)).sum())
-        total += int(poly.sum())
-        if got.any():
-            col = _push_pull(col, got)
-            part_px.setdefault(t["name"], []).append(col[got & (poly > 0)])
-        else:
-            empty.append((t, sl))
-        atlas[sl] = col
+        t.update(w=tw, h=th, slice=np.s_[y0:y0 + th, x0:x0 + tw], poly=poly, ppu=ppu,
+                 pts=t["origin"] + (gx.ravel()[:, None] * t["u"] + gy.ravel()[:, None] * t["v"]) / ppu)
         uv[t["name"]][t["k"]] = np.column_stack([(x0 + PAD + t["q"][:, 0] * ppu) / size,
                                                  1 - (y0 + PAD + t["q"][:, 1] * ppu) / size])
-
-    allpx = np.vstack([c for cs in part_px.values() for c in cs]) if part_px else np.full((1, 3), 128)
-    for t, sl in empty:
-        px = np.vstack(part_px[t["name"]]) if t["name"] in part_px else allpx
-        atlas[sl] = np.median(px, axis=0).astype(np.uint8)
-    return Bake(atlas, uv, direct / max(total, 1))
+    return tiles, uv
 
 
 def _sample(t, pts, views, ids, names, parts, faces, target, height, guard=True):

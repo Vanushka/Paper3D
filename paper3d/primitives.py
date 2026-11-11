@@ -28,12 +28,19 @@ def convex_hull(points) -> trimesh.Trimesh:
 
 def _extreme_points(pts: np.ndarray) -> np.ndarray:
     """Убирает точки, лежащие на рёбрах и гранях оболочки: иначе грань дробится на куски."""
-    from scipy.spatial import ConvexHull
+    from scipy.spatial import ConvexHull, QhullError
+
+    def volume(p):
+        try:
+            return ConvexHull(p).volume
+        except QhullError:  # без точки остальные легли в плоскость (вершина пирамиды)
+            return 0.0
+
     vol = ConvexHull(pts).volume
     keep = np.ones(len(pts), bool)
     for i in range(len(pts)):
         keep[i] = False
-        if keep.sum() < 4 or ConvexHull(pts[keep]).volume < vol * (1 - 1e-6):
+        if keep.sum() < 4 or volume(pts[keep]) < vol * (1 - 1e-6):
             keep[i] = True
     return pts[keep]
 
@@ -86,10 +93,85 @@ def pyramid(base_lo, base_hi, apex) -> trimesh.Trimesh:
     return convex_hull(pts)
 
 
+def prism_x(profile, x0: float, x1: float, fan: int = 0) -> trimesh.Trimesh:
+    """Призма вдоль X: многоугольник profile [(z, y), ...] вытянут от x0 до x1.
+
+    Профиль может быть вогнутым; торцы бьются на треугольники веером из вершины fan —
+    из неё должны быть видны все остальные вершины.
+    """
+    n = len(profile)
+    verts = [(x, y, z) for x in (x0, x1) for z, y in profile]
+    faces = []
+    for i in range(1, n - 1):
+        a, b, c = fan, (fan + i) % n, (fan + i + 1) % n
+        faces += [(a, c, b), (n + a, n + b, n + c)]
+    for i in range(n):
+        j = (i + 1) % n
+        faces += [(i, j, n + j), (i, n + j, n + i)]
+    mesh = trimesh.Trimesh(verts, faces)
+    mesh.fix_normals()
+    return mesh
+
+
 def union(*meshes: trimesh.Trimesh) -> trimesh.Trimesh:
     mesh = trimesh.boolean.union(list(meshes), engine="manifold")
     mesh.merge_vertices()
     return mesh
+
+
+def openings(mesh: trimesh.Trimesh, others) -> trimesh.Trimesh:
+    """Выпуклая деталь с отверстиями там, где в неё входят другие детали.
+
+    Снаружи форма не меняется: из граней вырезаются куски внутри others. Деталь,
+    прилегающая вплотную, должна заходить в mesh хотя бы чуть-чуть (contact_stub).
+    """
+    others = list(others)
+    other = union(*others) if len(others) > 1 else others[0]
+    cut = trimesh.boolean.difference([mesh, other], engine="manifold")
+    # от разности берём только треугольники на поверхности исходной детали
+    on = np.zeros(len(cut.faces), bool)
+    for n, d in zip(mesh.face_normals, np.einsum("ij,ij->i", mesh.face_normals, mesh.triangles[:, 0])):
+        on |= (np.abs(cut.triangles_center @ n - d) < 1e-4) & (cut.face_normals @ n > 0.999)
+    result = trimesh.Trimesh(_weld(_snap(cut.vertices, [mesh, other])), cut.faces[on], process=False)
+    result.merge_vertices()
+    result.update_faces(result.nondegenerate_faces(height=1e-9))
+    result.remove_unreferenced_vertices()
+    return result
+
+
+def contact_stub(part: trimesh.Trimesh, normal, offset: float, e: float = 0.01) -> trimesh.Trimesh:
+    """Тонкая пробка по пятну, которым part прилегает к плоскости normal·p = offset.
+
+    Внутрь (по normal) пробка сужается: соседние грани, в одной плоскости с которыми
+    стоит part, она задевает только по линии и не дробит.
+    """
+    n = np.asarray(normal, float)
+    foot = part.vertices[np.abs(part.vertices @ n - offset) < 1e-4]
+    mid = foot.mean(axis=0)
+    return convex_hull(np.vstack([foot - e * n, foot, mid + (foot - mid) * 0.9 + e * n]))
+
+
+def _snap(V: np.ndarray, sources, tol: float = 1e-4) -> np.ndarray:
+    """Булевы операции считают во float32: координаты, отличающиеся от координат исходных
+    деталей на погрешность, возвращаются к ним."""
+    V = np.array(V, float)
+    for k in range(3):
+        known = np.unique(np.concatenate([s.vertices[:, k] for s in sources]))
+        # convex_hull округляет к своей сетке — одно значение приходит в нескольких вариантах
+        known = known[np.concatenate([[True], np.diff(known) > tol])]
+        i = np.clip(np.searchsorted(known, V[:, k]), 1, len(known) - 1)
+        near = np.where(np.abs(known[i - 1] - V[:, k]) < np.abs(known[i] - V[:, k]), known[i - 1], known[i])
+        V[:, k] = np.where(np.abs(near - V[:, k]) < tol, near, V[:, k])
+    return V
+
+
+def _weld(V: np.ndarray, tol: float = 1e-4) -> np.ndarray:
+    """Сводит в одну точку вершины ближе tol (контур из двух булевых операций)."""
+    from scipy.spatial import cKDTree
+    V = V.copy()
+    for a, b in sorted(cKDTree(V).query_pairs(tol)):
+        V[b] = V[a]
+    return V
 
 
 def clip(mesh: trimesh.Trimesh, normal, origin) -> trimesh.Trimesh:

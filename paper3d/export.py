@@ -14,6 +14,7 @@ class Face:
     verts: list[int]        # контур грани (против часовой стрелки, если смотреть снаружи)
     normal: np.ndarray
     tris: list[int]         # треугольники сетки, из которых состоит грань
+    region: int = 0         # плоская область детали; куски одной области — без сгиба между ними
 
 
 def merge_faces(mesh: trimesh.Trimesh, convex: bool = True) -> list[Face]:
@@ -31,15 +32,27 @@ def merge_faces(mesh: trimesh.Trimesh, convex: bool = True) -> list[Face]:
     groups += [[i] for i in np.nonzero(~in_facet)[0]]
 
     result = []
-    for g in groups:
+    for region, g in enumerate(groups):
         normal = mesh.face_normals[g[0]]
         g = [int(i) for i in g]
         loop = _boundary_loop(mesh.faces[g])
         if loop is not None and (not convex or _is_convex(mesh.vertices[loop], normal)):
-            result.append(Face(loop, normal, g))
+            result.append(Face(loop, normal, g, region))
         else:
-            result += [Face(v, normal, t) for v, t in _convex_pieces(mesh, g, normal)]
+            result += [Face(v, normal, t, region) for v, t in _convex_pieces(mesh, g, normal)]
     return result
+
+
+def fold_edges(faces: list[Face]) -> list[list[tuple[int, int]]]:
+    """Для каждой грани — её рёбра без разрезов внутри одной плоской области
+    (их добавляет деление вогнутых граней на выпуклые; сгиба там нет)."""
+    edges = [[(a, b) for a, b in zip(f.verts, f.verts[1:] + f.verts[:1])] for f in faces]
+    owners: dict[tuple[int, int], list[int]] = {}
+    for f, fe in zip(faces, edges):
+        for a, b in fe:
+            owners.setdefault((min(a, b), max(a, b)), []).append(f.region)
+    flat = {e for e, r in owners.items() if len(r) == 2 and r[0] == r[1]}
+    return [[(a, b) for a, b in fe if (min(a, b), max(a, b)) not in flat] for fe in edges]
 
 
 def _is_convex(pts: np.ndarray, normal: np.ndarray) -> bool:
@@ -111,10 +124,12 @@ def _boundary_loop(faces: np.ndarray) -> list[int] | None:
 
 def export_obj(parts: dict[str, trimesh.Trimesh], faces: dict[str, list[Face]] | None = None,
                convex: bool = True, uv: dict[str, list[np.ndarray]] | None = None,
-               mtl: str | None = None) -> bytes:
+               mtl: str | None = None, up: str = "y") -> bytes:
     """OBJ, где каждая деталь — отдельный объект со своими гранями-многоугольниками.
 
     uv — UV-координаты вершин каждой грани (из texture.bake), mtl — имя файла материалов.
+    up — какая ось в файле смотрит вверх: "y" (как в модели) или "z" (Blender, PaperMaker);
+    при "z" модель поворачивается, морда смотрит в −Y.
     """
     faces = faces or {name: merge_faces(m, convex) for name, m in parts.items()}
     total = sum(len(f) for f in faces.values())
@@ -124,7 +139,8 @@ def export_obj(parts: dict[str, trimesh.Trimesh], faces: dict[str, list[Face]] |
     base, tbase = 1, 1
     for name, mesh in parts.items():
         lines.append(f"o {name}")
-        lines += [f"v {x:.5f} {y:.5f} {z:.5f}" for x, y, z in mesh.vertices]
+        V = mesh.vertices if up == "y" else mesh.vertices[:, [0, 2, 1]] * (1, -1, 1)
+        lines += [f"v {x:.5f} {y:.5f} {z:.5f}" for x, y, z in V]
         if uv is None:
             lines += ["f " + " ".join(str(base + i) for i in f.verts) for f in faces[name]]
         else:
@@ -138,12 +154,12 @@ def export_obj(parts: dict[str, trimesh.Trimesh], faces: dict[str, list[Face]] |
     return ("\n".join(lines) + "\n").encode()
 
 
-def export_textured(parts, faces, bake, name: str = "papercraft_model") -> dict[str, bytes]:
+def export_textured(parts, faces, bake, name: str = "papercraft_model", up: str = "y") -> dict[str, bytes]:
     """OBJ + MTL + PNG-атлас (файлы для zip)."""
     import cv2
     ok, png = cv2.imencode(".png", bake.image[:, :, ::-1])
     mtl = (f"newmtl paper\nKa 1 1 1\nKd 1 1 1\nKs 0 0 0\nillum 1\nmap_Kd {name}.png\n").encode()
-    obj = export_obj(parts, faces, uv=bake.uv, mtl=f"{name}.mtl")
+    obj = export_obj(parts, faces, uv=bake.uv, mtl=f"{name}.mtl", up=up)
     return {f"{name}.obj": obj, f"{name}.mtl": mtl, f"{name}.png": png.tobytes()}
 
 
