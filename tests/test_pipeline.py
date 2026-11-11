@@ -213,3 +213,28 @@ def test_coat_paints_black_white_and_dashes(cat):
     x1, y1 = (tail.max(0) * [1024, -1024] + [0, 1024]).astype(int)
     patch = lum[min(y0, y1):max(y0, y1), x0:x1]
     assert (patch < 60).mean() > 0.5 and (patch > 200).any()
+
+
+def test_sample_coat_face_from_sample_and_black_tail(cat):
+    from paper3d.sample_coat import paint_samples
+    q = p3.Quadruped()
+    parts = q.build()
+    faces = {n: p3.merge_faces(m) for n, m in parts.items()}
+    tex = paint_samples(q, parts, faces, size=1024)
+    assert {n: len(u) for n, u in tex.uv.items()} == {n: len(f) for n, f in faces.items()}
+
+    def patch(name, k):
+        uv = tex.uv[name][k]
+        x0, y0 = (uv.min(0) * [1024, -1024] + [0, 1024]).astype(int)
+        x1, y1 = (uv.max(0) * [1024, -1024] + [0, 1024]).astype(int)
+        return tex.image[min(y0, y1):max(y0, y1), x0:x1].reshape(-1, 3).astype(float)
+
+    front = next(k for k, f in enumerate(faces["head"]) if f.normal[2] > 0.99)
+    face = patch("head", front)
+    assert (face.mean(1) < 60).mean() > 0.15 and (face.mean(1) > 180).mean() > 0.15  # чёрное и белое
+    assert ((face[:, 0] - face[:, 2]) > 40).any()  # розовый нос
+    for k in range(len(faces["tail"])):  # хвост целиком чёрный, вместе с кончиком
+        assert np.median(patch("tail", k).mean(1)) < 60
+    for k, f in enumerate(faces["body"]):  # верх и низ, невидимые на образцах, — мех, не заливка
+        if abs(f.normal[1]) > 0.99:
+            assert patch("body", k).std(0).mean() > 4
