@@ -32,8 +32,18 @@ def test_chamfer_adds_one_face_per_edge():
 
 
 def test_parts_are_closed_and_low_poly(cat):
-    # туловище — с отверстиями под голову, лапы и хвост, остальные детали замкнутые
-    assert all(m.is_watertight and m.volume > 0 for n, m in cat.parts.items() if n != "body")
+    # туловище — с отверстиями под голову, лапы и хвост; у лап и хвоста нет стенки к
+    # туловищу, остальные детали замкнутые
+    # деталь → (ось, координата плоскости крепления к туловищу)
+    q = p3.Quadruped()
+    k = cat.parts["head"].vertices[:, 1].max() / q.build()["head"].vertices[:, 1].max()  # масштаб под height
+    opened = {"tail": (2, -k * q.body_d / 2)} | {n: (1, k * q.leg_h) for n in cat.parts if n.startswith("leg_")}
+    assert all(m.is_watertight and m.volume > 0 for n, m in cat.parts.items()
+               if n != "body" and n not in opened)
+    for n, (ax, v) in opened.items():
+        m = cat.parts[n]
+        on_wall = np.all(np.abs(m.triangles[:, :, ax] - v) < 1e-3, axis=1)
+        assert not m.is_watertight and not on_wall.any(), n
     assert cat.face_count < 120
     assert {"body", "head", "ear_left", "ear_right", "tail"} <= set(cat.parts)
     assert sum(n.startswith("leg_") for n in cat.parts) == 4
@@ -71,6 +81,16 @@ def test_params_roundtrip():
     assert p3.Quadruped.from_dict(q.to_dict() | {"junk": 1}) == q
 
 
+@pytest.mark.parametrize("height", [15, 30, 35])
+def test_export_keeps_model_height(height):
+    m = p3.generate(p3.Quadruped(), height=height)
+    for up, axis in (("y", 1), ("z", 2)):
+        V = np.array([[float(c) for c in line.split()[1:]]
+                      for line in p3.export_obj(m.parts, m.faces, up=up).decode().splitlines()
+                      if line.startswith("v ")])
+        assert np.ptp(V[:, axis]) == pytest.approx(height, abs=1e-3)
+
+
 def test_extreme_params_still_build():
     q = p3.Quadruped(**{f: getattr(p3.Quadruped(), f) for f in p3.Quadruped().to_dict()})
     q.tail_len = 0
@@ -78,7 +98,8 @@ def test_extreme_params_still_build():
     q.head_top_side = 3
     q.head_bottom_side = 3
     m = p3.generate(q)
-    assert "tail" not in m.parts and all(m.is_watertight for n, m in m.parts.items() if n != "body")
+    assert "tail" not in m.parts
+    assert all(m.is_watertight for n, m in m.parts.items() if n != "body" and not n.startswith("leg_"))
 
 
 def test_reference_mask():
@@ -266,3 +287,56 @@ def test_template_coat():
         if f.normal[1] < -0.99:
             belly = patch("body", k)
             assert np.median(belly.mean(1)) > 180 and belly.std(0).mean() > 4
+
+
+def test_template_coat_nori2():
+    from paper3d.template_coat import nori2, paint_templates
+    q = p3.Quadruped()
+    parts = q.build()
+    faces = {n: p3.merge_faces(m) for n, m in parts.items()}
+    tex = paint_templates(q, parts, faces, size=1024, templates=nori2())
+    assert {n: len(u) for n, u in tex.uv.items()} == {n: len(f) for n, f in faces.items()}
+
+    def patch(name, k):
+        uv = tex.uv[name][k]
+        x0, y0 = (uv.min(0) * [1024, -1024] + [0, 1024]).astype(int)
+        x1, y1 = (uv.max(0) * [1024, -1024] + [0, 1024]).astype(int)
+        return tex.image[min(y0, y1):max(y0, y1), x0:x1].reshape(-1, 3).astype(float)
+
+    face = patch("head", next(k for k, f in enumerate(faces["head"]) if f.normal[2] > 0.99))
+    assert (face.mean(1) < 60).mean() > 0.15 and (face.mean(1) > 180).mean() > 0.15  # чёрное и белое
+    assert ((face[:, 0] - face[:, 2]) > 40).any()  # розовый нос
+    top = patch("body", next(k for k, f in enumerate(faces["body"]) if f.normal[1] > 0.99))
+    assert np.median(top.mean(1)) < 80  # спина чёрная
+    # низ — с вида снизу: брюхо белое, по бокам чёрные пятна
+    belly = np.vstack([patch("body", k) for k, f in enumerate(faces["body"]) if f.normal[1] < -0.99])
+    assert np.median(belly.mean(1)) > 170 and (belly.mean(1) < 60).mean() > 0.05
+    tail = np.vstack([patch("tail", k) for k in range(len(faces["tail"]))])
+    assert np.median(tail.mean(1)) < 80  # хвост чёрный целиком
+
+
+def test_template_coat_nori2_hidden_leg_faces():
+    from paper3d.template_coat import _pick_view, nori2
+    ts = nori2()
+    assert _pick_view(ts, "leg_back_left", np.array([0, 0, 1.0])) == "back"    # перед задней лапы
+    assert _pick_view(ts, "leg_front_right", np.array([0, 0, -1.0])) == "front"  # зад передней
+    assert _pick_view(ts, "leg_front_left", np.array([1.0, 0, 0])) == "left"   # внутренняя грань
+    assert _pick_view(ts, "leg_front_left", np.array([-1.0, 0, 0])) == "left"  # внешняя
+    assert _pick_view(ts, "leg_back_right", np.array([0, 1.0, 0])) == "back"   # верх подушечки
+    assert _pick_view(ts, "body", np.array([0, -1.0, 0])) == "bottom"
+
+
+def test_nori2_templates_match_model():
+    """Шаблоны NORI2 — точные виды модели по умолчанию: силуэт совпадает с проекцией."""
+    import cv2
+    from paper3d.template_coat import NORI2_SIZE, NORI2_VIEWS, _bg_mask, to_pixels
+    parts = p3.Quadruped().build()
+    for view, (file, *_) in NORI2_VIEWS.items():
+        sil = ~_bg_mask(file)
+        assert sil.shape == NORI2_SIZE[::-1]
+        proj = np.zeros(sil.shape, np.uint8)
+        for m in parts.values():
+            for tri in m.vertices[m.faces]:
+                cv2.fillPoly(proj, [np.round(to_pixels(view, tri) * 16).astype(np.int32)], 1, shift=4)
+        proj = proj > 0
+        assert (sil & proj).sum() / (sil | proj).sum() > 0.98, view

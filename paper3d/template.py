@@ -178,7 +178,21 @@ class Quadruped:
         if "tail" in parts:
             inserts.append(contact_stub(parts["tail"], (0, 0, 1), zb))
         parts["body"] = openings(parts["body"], inserts)
+        # у лап и хвоста нет стенки, которой они прилегают к туловищу: там отверстие в
+        # туловище, а клапаны для склейки добавляются в редакторе развёртки
+        for name, m in parts.items():
+            if name.startswith("leg_"):
+                open_side(m, 1, y0)
+            elif name == "tail":
+                open_side(m, 2, zb)
         return parts
+
+
+def open_side(mesh: trimesh.Trimesh, axis: int, value: float) -> None:
+    """Убирает у детали грани, целиком лежащие в плоскости координата[axis] = value."""
+    keep = ~np.all(np.abs(mesh.vertices[mesh.faces][:, :, axis] - value) < 1e-4, axis=1)
+    mesh.update_faces(keep)
+    mesh.remove_unreferenced_vertices()
 
 
 def keypoints(q: Quadruped) -> dict[str, tuple[float, float, float]]:

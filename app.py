@@ -11,7 +11,7 @@ from paper3d.camera import Camera, overlay
 from paper3d.silhouette import load_image
 from paper3d.coat import paint
 from paper3d.sample_coat import paint_samples
-from paper3d.template_coat import paint_templates
+from paper3d.template_coat import nori2, paint_templates
 from paper3d.export import export_textured
 from paper3d.texture import bake
 from paper3d.viewer import viewer_html
@@ -26,19 +26,6 @@ st.set_page_config(
 
 st.title("📐 Paper3D AI")
 st.caption("Low-poly модели для Papercraft из простых деталей")
-
-# центральная колонка с 3D-просмотром едет за прокруткой (боковые колонки длинные)
-st.markdown("""
-<style>
-div[data-testid="stColumn"]:has(.st-key-viewer) {
-    position: sticky;
-    top: 4rem;
-    align-self: flex-start;
-    max-height: calc(100vh - 5rem);
-    overflow-y: auto;
-}
-</style>
-""", unsafe_allow_html=True)
 
 MODEL_COLOR = "#8c9096"  # цвет модели без текстуры
 VIEWER_LOADING = """
@@ -105,11 +92,12 @@ def sample_painted(params_json: str, convex: bool):
 
 
 @st.cache_data(show_spinner="Раскрашиваю по шаблонам…", max_entries=4)
-def template_painted(params_json: str, convex: bool):
-    """Окрас по шаблонам-видам (спереди, сзади, сверху, с боков; в единицах шаблона)."""
+def template_painted(params_json: str, convex: bool, version: int = 1):
+    """Окрас по шаблонам-видам: 1 — нарисованные виды, 2 — точные виды с окрасом Нори по фото."""
     q = p3.Quadruped.from_dict(json.loads(params_json))
     parts = q.build()
-    return paint_templates(q, parts, {n: p3.merge_faces(m, convex) for n, m in parts.items()})
+    return paint_templates(q, parts, {n: p3.merge_faces(m, convex) for n, m in parts.items()},
+                           templates=nori2() if version == 2 else None)
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
@@ -138,19 +126,20 @@ viewer = center.container(key="viewer")
 with viewer:
     st.subheader("3D-просмотр")
     t1, t2 = st.columns(2)
-    colors = t1.selectbox("🎨 Окраска", ["tpl", "nori", "coat", "photo", "none"], key="colors",
+    colors = t1.selectbox("🎨 Окраска", ["tpl2", "tpl", "nori", "coat", "photo", "none"], index=1, key="colors",
                           label_visibility="collapsed",
-                          format_func={"tpl": "🐈‍⬛ Нори по шаблонам", "nori": "🐈 Нори по образцам",
+                          format_func={"tpl2": "🐈‍⬛ Нори по шаблонам 2", "tpl": "🐈‍⬛ Нори по шаблонам 1",
+                                       "nori": "🐈 Нори по образцам",
                                        "coat": "🎨 Окрас Нори (рисованный)",
                                        "photo": "📷 Проекция с фото по камерам", "none": "Без цвета"}.get)
-    edges = t2.checkbox("Линии сгиба", value=True, key="edges")
+    edges = t2.checkbox("Линии сгиба", value=False, key="edges")
     screen = st.empty()
     screen.html(VIEWER_LOADING)
 
 with right:
     st.subheader("Параметры")
 
-    height = st.number_input("Высота модели, см", 1.0, 100.0, 15.0, step=1.0)
+    height = st.number_input("Высота модели, см", 1.0, 100.0, 25.0, step=1.0)
     convex = st.checkbox("Только выпуклые грани", value=True,
                          help="Вогнутые грани делятся на выпуклые части: не все программы развёртки "
                               "правильно читают вогнутые многоугольники из OBJ. Новые рёбра плоские (сгиб 0°).")
@@ -204,7 +193,8 @@ with viewer:
         st.stop()
 
     params_json = json.dumps(params.to_dict())
-    tex = {"tpl": lambda: template_painted(params_json, convex), "nori": lambda: sample_painted(params_json, convex),
+    tex = {"tpl2": lambda: template_painted(params_json, convex, 2),
+           "tpl": lambda: template_painted(params_json, convex), "nori": lambda: sample_painted(params_json, convex),
            "coat": lambda: painted(params_json, convex),
            "photo": lambda: baked(params_json, convex, tuple(photos)), "none": lambda: None}[colors]()
     screen.iframe(viewer_html(model.parts, model.faces, tex, edges=edges, height=600, color=MODEL_COLOR), height=600)
@@ -219,10 +209,11 @@ with viewer:
     c3.metric("Ш × В × Д, см", f"{size[0]:.1f} × {size[1]:.1f} × {size[2]:.1f}")
 
     def colored_zip(params_json=params_json, photos=tuple(photos)) -> bytes:
-        # собирается по нажатию: без цвета в просмотре — окрас по шаблонам
+        # собирается по нажатию: без цвета в просмотре — окрас по шаблонам 2
         tex = {"photo": lambda: baked(params_json, convex, photos), "coat": lambda: painted(params_json, convex),
-               "nori": lambda: sample_painted(params_json, convex)}.get(
-                   colors, lambda: template_painted(params_json, convex))()
+               "nori": lambda: sample_painted(params_json, convex),
+               "tpl": lambda: template_painted(params_json, convex)}.get(
+                   colors, lambda: template_painted(params_json, convex, 2))()
         return p3.to_zip(export_textured(model.parts, model.faces, tex, up=up))
 
     c1, c2 = st.columns(2)
