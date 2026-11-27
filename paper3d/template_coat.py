@@ -110,11 +110,20 @@ NORI1 = Templates(
 
 # --- Нори по шаблонам 2: точные виды модели по умолчанию -------------------------------------
 
-# Шаблоны NORI2 — ортографические виды Quadruped() по умолчанию в масштабе NORI2_PPU пикселей
-# на единицу; NORI2_ORIGIN — пиксель начала координат модели на каждом виде. Холсты и положение
-# модели — как у серых шаблонов сторон (1066×1026, ≈68,5 пикс/ед), увеличенных в 1,5 раза.
-NORI2_PPU = 1.5 * 68.45
-NORI2_SIZE = (1599, 1539)   # ширина, высота
+# NORI2: пять изображений имеют исходный размер 1066×1026 и масштаб 68.45 px/ед.
+# Вид снизу сделан отдельно: 1233×1275, масштаб примерно на 20% крупнее.
+# Поэтому для каждого вида храним собственный масштаб и начало координат.
+NORI2_PPU = 68.45  # базовый масштаб для front/back/top/left/right
+NORI2_SIZE = (1066, 1026)  # базовый холст: ширина, высота (для совместимости)
+NORI2_VIEW_SCALE = {
+    "front": 1.0, "back": 1.0, "top": 1.0,
+    "bottom": 1.2, "right": 1.0, "left": 1.0,
+}
+NORI2_VIEW_PPU = {v: NORI2_PPU * s for v, s in NORI2_VIEW_SCALE.items()}
+NORI2_SIZES = {
+    "front": (1066, 1026), "back": (1066, 1026), "top": (1066, 1026),
+    "bottom": (1233, 1275), "right": (1066, 1026), "left": (1066, 1026),
+}
 NORI2_VIEWS = {
     "front": ("nori2_front.png", (0, 0, 1), (1, 0, 0), (0, -1, 0)),
     "back": ("nori2_back.png", (0, 0, -1), (-1, 0, 0), (0, -1, 0)),
@@ -125,9 +134,14 @@ NORI2_VIEWS = {
     # бок −X (детали *_left) — правый бок кота: голова справа, как на шаблоне «Справа»
     "left": ("nori2_left.png", (-1, 0, 0), (0, 0, 1), (0, -1, 0)),
 }
-NORI2_ORIGIN = {v: (1.5 * x, 1.5 * y) for v, (x, y) in {
+_NORI2_BASE_ORIGIN = {
     "front": (532.5, 984.2), "back": (532.5, 984.2), "top": (532.3, 431.4),
-    "bottom": (532.3, 431.4), "right": (444.2, 984.7), "left": (620.0, 984.7)}.items()}
+    "bottom": (532.3, 431.4), "right": (444.2, 984.7), "left": (620.0, 984.7),
+}
+NORI2_ORIGIN = {
+    v: (NORI2_VIEW_SCALE[v] * x, NORI2_VIEW_SCALE[v] * y)
+    for v, (x, y) in _NORI2_BASE_ORIGIN.items()
+}
 
 
 def to_pixels(view: str, P) -> np.ndarray:
@@ -135,7 +149,8 @@ def to_pixels(view: str, P) -> np.ndarray:
     _, _, U, V = NORI2_VIEWS[view]
     P = np.asarray(P, float)
     o = NORI2_ORIGIN[view]
-    return np.column_stack([o[0] + P @ U * NORI2_PPU, o[1] + P @ V * NORI2_PPU])
+    ppu = NORI2_VIEW_PPU[view]
+    return np.column_stack([o[0] + P @ U * ppu, o[1] + P @ V * ppu])
 
 
 def _nori2() -> Templates:
@@ -146,8 +161,9 @@ def _nori2() -> Templates:
     rects = {}
     for view, box in boxes.items():
         o = NORI2_ORIGIN[view]
-        rects[view] = {g: (o[0] + u0 * NORI2_PPU, o[0] + u1 * NORI2_PPU,
-                           o[1] + v0 * NORI2_PPU, o[1] + v1 * NORI2_PPU)
+        ppu = NORI2_VIEW_PPU[view]
+        rects[view] = {g: (o[0] + u0 * ppu, o[0] + u1 * ppu,
+                           o[1] + v0 * ppu, o[1] + v1 * ppu)
                        for g, ((u0, u1), (v0, v1)) in box.items()}
     ear_front = {n: tuple(map(tuple, to_pixels("front", parts[n].vertices[EAR_CORNERS])))
                  for n in ("ear_left", "ear_right")}
@@ -185,6 +201,13 @@ def paint_templates(q, parts, faces, size: int = 4096, templates: Templates | No
     for t in tiles:
         name, f, P = t["name"], t["face"], t["pts"]
         col, got = face_colors(ts, q, parts, boxes, name, f.normal, _inset(P, t["P"]))
+        # Подбородок — нижняя поверхность головы. Не берём её с вида снизу:
+        # там в проекции рядом находятся подушечки передних лап, которые могут
+        # ошибочно попасть на подбородок. Здесь должна быть только белая шерсть.
+        if name == "head" and f.normal[1] < -0.5:
+            side, flow = _axes(f.normal)
+            col = _tile(_white(ts.white_swatch), P @ side * ppu, P @ flow * ppu)
+            got = np.ones(len(P), dtype=bool)
         if got.any() and not got.all():   # фон шаблона — продолжаем цвет соседних мест грани
             img = np.clip(col, 0, 255).reshape(t["h"], t["w"], 3).astype(np.uint8)
             col = _push_pull(img, got.reshape(t["h"], t["w"])).reshape(-1, 3).astype(float)
